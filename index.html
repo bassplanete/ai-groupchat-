@@ -383,6 +383,80 @@
       cursor: pointer;
       white-space: nowrap;
     }
+    .send-btn:disabled, .ghost-btn:disabled { opacity: .55; }
+    .composer-sub {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 6px 4px 0;
+    }
+    .auto-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--quiet);
+      cursor: pointer;
+      user-select: none;
+      min-height: 32px;
+    }
+    .auto-toggle input {
+      position: absolute;
+      opacity: 0;
+      width: 1px;
+      height: 1px;
+    }
+    .switch-track {
+      position: relative;
+      width: 34px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--fill);
+      transition: background-color .15s ease;
+      flex: none;
+    }
+    .switch-track::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: var(--card);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, .25);
+      transition: transform .15s ease;
+    }
+    .auto-toggle input:checked + .switch-track { background: var(--key); }
+    .auto-toggle input:checked + .switch-track::after { transform: translateX(14px); }
+    .auto-toggle input:focus-visible + .switch-track { box-shadow: 0 0 0 2px var(--key); }
+    .discuss-status {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin: 0 auto 8px;
+      width: fit-content;
+      max-width: 100%;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: var(--blue-bg);
+      color: var(--blue);
+      font-size: 12.5px;
+      font-weight: 600;
+      text-align: center;
+    }
+    .discuss-status .spinner {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      border: 2px solid currentColor;
+      border-right-color: transparent;
+      animation: spin .8s linear infinite;
+      flex: none;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
     .sheet-backdrop {
       position: fixed;
       inset: 0;
@@ -444,6 +518,7 @@
         <div class="tools-row">
           <span class="role-chip" id="myRoleChip"><span class="role-dot dot-host"></span><span id="myRoleText">연결 중</span></span>
           <span class="spacer"></span>
+          <button class="ghost-btn hidden" id="discussBtn" type="button">AI 토론 시작</button>
           <button class="ghost-btn" id="refreshBtn" type="button">새로고침</button>
           <button class="ghost-btn hidden" id="resetOpenBtn" type="button">초기화</button>
           <button class="ghost-btn" id="logoutBtn" type="button">토큰 변경</button>
@@ -454,9 +529,20 @@
       <main class="chat" id="chatList"></main>
 
       <div class="composer-wrap">
+        <div class="discuss-status hidden" id="discussStatus" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="discussStatusText">AI들이 토론하고 있어요... (약 15~20초)</span>
+        </div>
         <div class="composer">
           <textarea id="msgInput" rows="1" placeholder="단톡방에 메시지 보내기"></textarea>
           <button class="send-btn" id="sendBtn" type="button">전송</button>
+        </div>
+        <div class="composer-sub">
+          <label class="auto-toggle hidden" id="autoDiscussWrap" for="autoDiscussToggle">
+            <input type="checkbox" id="autoDiscussToggle" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+            <span>전송 시 자동 토론</span>
+          </label>
         </div>
       </div>
     </div>
@@ -489,6 +575,7 @@
   <script>
     const MCP_BASE = 'https://dgeciyqwnmufrsjslcjp.supabase.co/functions/v1/ai-groupchat-mcp';
     const STORAGE_KEY = 'ai-groupchat:token:v1';
+    const AUTO_DISCUSS_KEY = 'ai-groupchat:auto-discuss:v1';
     const MSG_HEADER_RE = /^\[#(\d+)\]\s+(.+?)\s+\((host|director|producer|system)\)\s+·\s+(.+?)\s+·\s+(.+)$/;
 
     const els = {
@@ -510,6 +597,11 @@
       myRoleText: document.getElementById('myRoleText'),
       refreshBtn: document.getElementById('refreshBtn'),
       resetOpenBtn: document.getElementById('resetOpenBtn'),
+      discussBtn: document.getElementById('discussBtn'),
+      discussStatus: document.getElementById('discussStatus'),
+      discussStatusText: document.getElementById('discussStatusText'),
+      autoDiscussWrap: document.getElementById('autoDiscussWrap'),
+      autoDiscussToggle: document.getElementById('autoDiscussToggle'),
       logoutBtn: document.getElementById('logoutBtn'),
       errorBar: document.getElementById('errorBar'),
       chatList: document.getElementById('chatList'),
@@ -530,6 +622,34 @@
     let currentRoom = null;
     let lastMsgCount = 0;
     let pollTimer = null;
+    let discussing = false;
+    let autoPrefLoaded = false;
+
+    function canDiscuss() {
+      return myRole === 'host' || myRole === 'director';
+    }
+
+    function setDiscussing(on) {
+      discussing = on;
+      els.discussStatus.classList.toggle('hidden', !on);
+      els.discussBtn.disabled = on;
+      els.sendBtn.disabled = on;
+      els.refreshBtn.disabled = on;
+    }
+
+    async function runAutoDiscuss() {
+      if (discussing) return;
+      setDiscussing(true);
+      showError(els.errorBar, '');
+      try {
+        await callMcp('auto_discuss', {});
+        await refreshRoom(true);
+      } catch (err) {
+        showError(els.errorBar, err.message);
+      } finally {
+        setDiscussing(false);
+      }
+    }
 
     function getHashToken() {
       const hash = window.location.hash || '';
@@ -674,6 +794,13 @@
         els.myRoleChip.innerHTML = `<span class="role-dot ${dotCls}"></span><span>${health.label || myRole}</span>`;
         els.resetOpenBtn.classList.toggle('hidden', myRole !== 'host');
         els.topicAction.classList.toggle('hidden', myRole === 'producer');
+        els.discussBtn.classList.toggle('hidden', !canDiscuss());
+        els.autoDiscussWrap.classList.toggle('hidden', !canDiscuss());
+        if (!autoPrefLoaded) {
+          autoPrefLoaded = true;
+          const pref = localStorage.getItem(AUTO_DISCUSS_KEY);
+          if (pref !== null) els.autoDiscussToggle.checked = pref === '1';
+        }
 
         const text = await callMcp('read_room', { limit: 100 });
         const messages = parseMessages(text);
@@ -724,6 +851,10 @@
       els.tokenInput.value = '';
     });
     els.refreshBtn.addEventListener('click', () => refreshRoom(false));
+    els.discussBtn.addEventListener('click', () => runAutoDiscuss());
+    els.autoDiscussToggle.addEventListener('change', () => {
+      localStorage.setItem(AUTO_DISCUSS_KEY, els.autoDiscussToggle.checked ? '1' : '0');
+    });
     els.sendBtn.addEventListener('click', async () => {
       const content = els.msgInput.value.trim();
       if (!content) return;
@@ -733,10 +864,13 @@
         els.msgInput.value = '';
         els.msgInput.style.height = 'auto';
         await refreshRoom(true);
+        if (canDiscuss() && els.autoDiscussToggle.checked) {
+          await runAutoDiscuss();
+        }
       } catch (err) {
         showError(els.errorBar, err.message);
       } finally {
-        els.sendBtn.disabled = false;
+        els.sendBtn.disabled = discussing;
       }
     });
     els.msgInput.addEventListener('input', () => {
